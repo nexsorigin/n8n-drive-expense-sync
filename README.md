@@ -519,6 +519,38 @@ The workflow requires spreadsheet read and write access so it can:
 
 12. Publish or activate the workflow only after all checks pass.
 
+## Backups
+
+n8n keeps everything in the Docker volume `n8n_n8n_data`: workflows, credentials, the encryption key that protects those credentials, settings and run history. `bin/ez stop` never deletes it. To save a copy:
+
+```bash
+bin/ez backup
+```
+
+This works whether n8n is running or stopped. If n8n is running, it is paused for the few seconds the copy takes, so the database is captured consistently. Each backup goes in `backups/<date-time>/`:
+
+| File | What it is |
+|---|---|
+| `n8n-data.tar.gz` | The whole volume. This is what you restore. |
+| `workflows/` | Each workflow as JSON, for reading or importing one at a time. |
+| `credentials/` | Each credential as JSON, still encrypted. |
+| `RESTORE.txt` | The exact restore commands for this backup. |
+
+Before finishing, the command opens the archived database and runs an integrity check.
+
+**Keep backups private.** The archive holds the encryption key next to the encrypted credentials, which together unlock your Google sign-ins. `backups/` is git-ignored, and only your user can read it. Don't put it in a shared or synced folder. Set `EZ_BACKUP_DIR` to save backups somewhere else. Old backups are not deleted automatically.
+
+**To restore**, follow `RESTORE.txt` in the backup folder. It replaces the volume with the archived one:
+
+```bash
+bin/ez stop
+docker volume rm n8n_n8n_data
+docker volume create n8n_n8n_data
+docker run --rm --user 0 -v n8n_n8n_data:/data -v "$PWD/backups/<date-time>":/backup:ro \
+  --entrypoint tar docker.n8n.io/n8nio/n8n:stable -xzf /backup/n8n-data.tar.gz -C /data
+bin/ez start
+```
+
 ## Recommended Deployment Process
 
 1. Keep the workflow on a Manual Trigger.

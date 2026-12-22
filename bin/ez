@@ -14,6 +14,8 @@
 #   bin/ez import             Import workflows/*.json into n8n, filled in from .env
 #   bin/ez bridge start|stop|status|logs   Manage the Codex bridge on its own
 #   bin/ez codex-login        Sign Codex in for the bridge with your ChatGPT account (opens a browser)
+#   bin/ez backup             Save the n8n data volume and readable workflow/credential exports to
+#                             backups/<date-time>/ (private; n8n may be running or stopped)
 #
 # Environment overrides:
 #   EZ_VOLUME          External data volume name   (default: n8n_n8n_data)
@@ -22,6 +24,7 @@
 #                      the host in Google OAuth redirects, or sign-ins fail as Unauthorized)
 #   EZ_DOCKER_TIMEOUT  Seconds to wait for Docker   (default: 120)
 #   EZ_N8N_TIMEOUT     Seconds to wait for n8n      (default: 90)
+#   EZ_BACKUP_DIR      Where backups are saved      (default: ./backups)
 
 set -euo pipefail
 
@@ -332,8 +335,125 @@ cmd_import() {
   ok "Imported. Open n8n to review: $EDITOR_URL"
 }
 
+# ---------- backup ----------
+BACKUP_DIR="${EZ_BACKUP_DIR:-$ROOT/backups}"
+
+# Exports every workflow and credential (credentials stay encrypted) and writes them to
+# stdout as a tar stream. Runs inside an n8n container; CLI chatter goes to stderr only on failure.
+# shellcheck disable=SC2016
+EXPORT_SH='set -e
+t=/tmp/ez-backup; rm -rf "$t" "$t.log"; mkdir -p "$t/workflows" "$t/credentials"
+n8n export:workflow --backup --output="$t/workflows/" >"$t.log" 2>&1 || { cat "$t.log" >&2; exit 1; }
+n8n export:credentials --backup --output="$t/credentials/" >>"$t.log" 2>&1 || grep -qi "no credentials" "$t.log" || { cat "$t.log" >&2; exit 1; }
+tar -C "$t" -cf - workflows credentials
+rm -rf "$t" "$t.log"'
+
+n8n_image() { # the running container's image, else the one compose.yaml names
+  local container
+  container="$(compose ps -q n8n 2>/dev/null)"
+  if [ -n "$container" ]; then
+    docker inspect -f '{{.Config.Image}}' "$container"
+  else
+    compose config --images 2>/dev/null | head -1
+  fi
+}
+
+cmd_backup() {
+  require_cli
+  docker_running || die "Docker is not running. Start Docker Desktop (n8n itself may stay stopped)."
+  docker volume inspect "$VOLUME" >/dev/null 2>&1 || die "Volume '$VOLUME' not found; nothing to back up."
+  local image container="" dest
+  image="$(n8n_image)"
+  [ -n "$image" ] || die "Could not tell which n8n image to use from compose.yaml."
+  docker image inspect "$image" >/dev/null 2>&1 || die "Image $image is not downloaded. Run: bin/ez pull"
+  if [ -n "$(compose ps -q --status running n8n 2>/dev/null)" ]; then container="$(compose ps -q n8n)"; fi
+
+  # The archive holds n8n's encryption key next to the encrypted credentials:
+  # together they unlock your Google sign-ins. Only your user may read backups.
+  umask 077
+  mkdir -p "$BACKUP_DIR"
+  chmod 700 "$BACKUP_DIR"
+  dest="$BACKUP_DIR/$(date +%Y%m%d-%H%M%S)"
+  mkdir "$dest"
+
+  info "Exporting workflows and credentials (credentials stay encrypted)..."
+  if [ -n "$container" ]; then
+    docker exec "$container" sh -c "$EXPORT_SH" | tar -C "$dest" -xf -
+  else
+    docker run --rm --user node -v "$VOLUME:/home/node/.n8n" --entrypoint sh "$image" -c "$EXPORT_SH" | tar -C "$dest" -xf -
+  fi
+
+  info "Archiving the whole '$VOLUME' volume..."
+  if [ -n "$container" ]; then
+    # Freeze n8n for the few seconds the copy takes, so the database files are consistent.
+    # shellcheck disable=SC2064
+    trap "docker unpause '$container' >/dev/null 2>&1 || true" EXIT
+    docker pause "$container" >/dev/null
+  fi
+  docker run --rm --user 0 -v "$VOLUME:/data:ro" --entrypoint tar "$image" -C /data -czf - . >"$dest/n8n-data.tar.gz"
+  if [ -n "$container" ]; then
+    docker unpause "$container" >/dev/null
+    trap - EXIT
+  fi
+
+  backup_verify "$dest"
+  backup_restore_notes "$dest" "$image"
+  chmod -R go-rwx "$dest"
+  ok "Backup saved: ${dest#"$ROOT"/} ($(du -sh "$dest" | cut -f1 | tr -d ' '))"
+  warn "It contains your n8n encryption key and credentials. Keep it private; never commit or share it."
+}
+
+# Opens the archived database to make sure the backup can actually be restored.
+backup_verify() {
+  local dest="$1" check
+  tar -tzf "$dest/n8n-data.tar.gz" | grep -qx './config' || die "Backup is missing n8n's config (encryption key): $dest"
+  tar -tzf "$dest/n8n-data.tar.gz" | grep -qx './database.sqlite' || die "Backup is missing database.sqlite: $dest"
+  if ! command -v sqlite3 >/dev/null 2>&1; then
+    warn "sqlite3 not found; skipped the database check."
+    return 0
+  fi
+  check="$(mktemp -d)"
+  tar -xzf "$dest/n8n-data.tar.gz" -C "$check" ./database.sqlite $(tar -tzf "$dest/n8n-data.tar.gz" | grep -x './database.sqlite-wal' || true)
+  local result workflows credentials
+  result="$(sqlite3 "$check/database.sqlite" 'PRAGMA integrity_check;' 2>&1 | head -1)"
+  workflows="$(sqlite3 "$check/database.sqlite" 'SELECT count(*) FROM workflow_entity;' 2>/dev/null || echo '?')"
+  credentials="$(sqlite3 "$check/database.sqlite" 'SELECT count(*) FROM credentials_entity;' 2>/dev/null || echo '?')"
+  rm -rf "$check"
+  [ "$result" = "ok" ] || die "The archived database failed its integrity check ($result): $dest"
+  ok "Database check passed: $workflows workflows, $credentials credentials"
+  ok "Readable exports: $(find "$dest/workflows" -name '*.json' | wc -l | tr -d ' ') workflows, $(find "$dest/credentials" -name '*.json' | wc -l | tr -d ' ') credentials (encrypted)"
+}
+
+backup_restore_notes() {
+  local dest="$1" image="$2"
+  cat >"$dest/RESTORE.txt" <<EOF
+n8n backup taken $(date '+%Y-%m-%d %H:%M:%S %Z') from volume '$VOLUME' ($image).
+
+  n8n-data.tar.gz   The whole volume: database (workflows, credentials, run history),
+                    config (the encryption key) and settings. This is what you restore.
+  workflows/        Each workflow as JSON, for reading or importing one at a time.
+  credentials/      Each credential as JSON, still encrypted with the key in config.
+
+Keep this folder private: with config, the credentials can be decrypted.
+
+Restore everything (replaces the current n8n data), from the project folder:
+
+  bin/ez stop
+  docker volume rm $VOLUME
+  docker volume create $VOLUME
+  docker run --rm --user 0 -v $VOLUME:/data -v "$dest":/backup:ro \\
+    --entrypoint tar $image -xzf /backup/n8n-data.tar.gz -C /data
+  bin/ez start
+
+Import a single workflow into a running n8n instead:
+
+  docker cp "$dest/workflows/<file>.json" n8n:/tmp/wf.json
+  docker exec n8n n8n import:workflow --input=/tmp/wf.json
+EOF
+}
+
 usage() {
-  sed -n '3,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '3,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 main() {
@@ -349,6 +469,7 @@ main() {
     import)  cmd_import "$@" ;;
     bridge)  cmd_bridge "$@" ;;
     codex-login) cmd_codex_login ;;
+    backup)  cmd_backup "$@" ;;
     -h|--help|help|"") usage ;;
     *) usage; die "Unknown command: $cmd" ;;
   esac

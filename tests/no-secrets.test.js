@@ -88,7 +88,7 @@ test('no sensitive files would be committed', { skip: skipNoRepo }, () => {
 });
 
 test('files that hold secrets are git-ignored', { skip: skipNoRepo }, () => {
-  const mustIgnore = ['.env', '.env.local', '.codex-bridge/auth.json', '.cache/codex-bridge.log', '.n8n-import/workflows/x.json', 'credentials.json', 'client_secret_1.json', 'key.pem'];
+  const mustIgnore = ['.env', '.env.local', '.codex-bridge/auth.json', '.cache/codex-bridge.log', 'backups/20261222-120000/n8n-data.tar.gz', 'backups/20261222-120000/credentials/x.json', '.n8n-import/workflows/x.json', 'credentials.json', 'client_secret_1.json', 'key.pem'];
   const notIgnored = mustIgnore.filter((p) => {
     try {
       git(['check-ignore', '-q', '--no-index', p]);

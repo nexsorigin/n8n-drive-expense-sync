@@ -28,6 +28,10 @@ docker-compose.override.yml
 # The Codex bridge's own ChatGPT sign-in (holds tokens), and its logs and compiled helper
 .codex-bridge/
 
+# bin/ez backup: the n8n volume archive holds the encryption key and credentials
+backups/
+*.tar.gz
+
 # Claude Code personal settings
 .claude/settings.local.json
 
