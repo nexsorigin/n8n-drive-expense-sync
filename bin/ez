@@ -1,0 +1,357 @@
+#!/usr/bin/env bash
+#
+# ez — start, stop and restart the local n8n stack (Docker + compose.yaml) and the Codex bridge.
+#
+# Usage:
+#   bin/ez start              Start Docker if needed, create the data volume if missing, bring n8n
+#                             up, then start the Codex bridge
+#   bin/ez stop               Stop the Codex bridge and this project's containers (data volume kept)
+#   bin/ez stop --docker      Same as stop, then quit Docker Desktop
+#   bin/ez restart            stop + start
+#   bin/ez status             Show Docker, volume and container state
+#   bin/ez logs [-f]          Show n8n logs (-f to follow)
+#   bin/ez pull               Pull the latest image for the configured tag
+#   bin/ez import             Import workflows/*.json into n8n, filled in from .env
+#   bin/ez bridge start|stop|status|logs   Manage the Codex bridge on its own
+#   bin/ez codex-login        Sign Codex in for the bridge with your ChatGPT account (opens a browser)
+#
+# Environment overrides:
+#   EZ_VOLUME          External data volume name   (default: n8n_n8n_data)
+#   EZ_URL             n8n health URL               (default: http://127.0.0.1:5678/healthz)
+#   EZ_EDITOR_URL      n8n address to open          (default: http://localhost:5678; must match
+#                      the host in Google OAuth redirects, or sign-ins fail as Unauthorized)
+#   EZ_DOCKER_TIMEOUT  Seconds to wait for Docker   (default: 120)
+#   EZ_N8N_TIMEOUT     Seconds to wait for n8n      (default: 90)
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+COMPOSE_FILE="$ROOT/compose.yaml"
+VOLUME="${EZ_VOLUME:-n8n_n8n_data}"
+HEALTH_URL="${EZ_URL:-http://127.0.0.1:5678/healthz}"
+EDITOR_URL="${EZ_EDITOR_URL:-http://localhost:5678}"
+DOCKER_TIMEOUT="${EZ_DOCKER_TIMEOUT:-120}"
+N8N_TIMEOUT="${EZ_N8N_TIMEOUT:-90}"
+
+# ---------- output ----------
+if [ -t 1 ]; then
+  C_BLUE=$'\033[34m'; C_GREEN=$'\033[32m'; C_YELLOW=$'\033[33m'; C_RED=$'\033[31m'; C_OFF=$'\033[0m'
+else
+  C_BLUE=""; C_GREEN=""; C_YELLOW=""; C_RED=""; C_OFF=""
+fi
+info() { printf '%s==>%s %s\n' "$C_BLUE" "$C_OFF" "$*"; }
+ok()   { printf '%s ok%s %s\n' "$C_GREEN" "$C_OFF" "$*"; }
+warn() { printf '%s !!%s %s\n' "$C_YELLOW" "$C_OFF" "$*" >&2; }
+die()  { printf '%serr%s %s\n' "$C_RED" "$C_OFF" "$*" >&2; exit 1; }
+
+compose() { docker compose -f "$COMPOSE_FILE" --project-directory "$ROOT" "$@"; }
+
+# ---------- dependency checks ----------
+require_cli() {
+  command -v docker >/dev/null 2>&1 || die "docker CLI not found. Install Docker Desktop: https://docs.docker.com/desktop/"
+  docker compose version >/dev/null 2>&1 || die "'docker compose' (v2) not available."
+  [ -f "$COMPOSE_FILE" ] || die "compose.yaml not found at $COMPOSE_FILE"
+}
+
+docker_running() { docker info >/dev/null 2>&1; }
+
+start_docker() {
+  if docker_running; then
+    ok "Docker is running"
+    return
+  fi
+
+  info "Starting Docker..."
+  case "$(uname -s)" in
+    Darwin)
+      [ -d /Applications/Docker.app ] || die "Docker Desktop not found in /Applications."
+      open -g -a Docker
+      ;;
+    Linux)
+      if command -v systemctl >/dev/null 2>&1; then
+        sudo systemctl start docker
+      else
+        die "Docker is not running and systemctl is unavailable. Start the Docker daemon manually."
+      fi
+      ;;
+    *)
+      die "Docker is not running. Start it manually on $(uname -s)."
+      ;;
+  esac
+
+  local waited=0
+  while ! docker_running; do
+    [ "$waited" -ge "$DOCKER_TIMEOUT" ] && die "Docker did not become ready within ${DOCKER_TIMEOUT}s."
+    sleep 2
+    waited=$((waited + 2))
+    printf '.'
+  done
+  [ "$waited" -gt 0 ] && printf '\n'
+  ok "Docker is ready"
+}
+
+quit_docker() {
+  case "$(uname -s)" in
+    Darwin)
+      info "Quitting Docker Desktop..."
+      osascript -e 'quit app "Docker"' >/dev/null 2>&1 || warn "Could not quit Docker Desktop."
+      ;;
+    Linux)
+      info "Stopping Docker daemon..."
+      sudo systemctl stop docker docker.socket || warn "Could not stop the Docker daemon."
+      ;;
+    *)
+      warn "Don't know how to stop Docker on $(uname -s); leaving it running."
+      ;;
+  esac
+}
+
+ensure_volume() {
+  if docker volume inspect "$VOLUME" >/dev/null 2>&1; then
+    ok "Volume '$VOLUME' exists"
+  else
+    info "Creating external volume '$VOLUME'..."
+    docker volume create "$VOLUME" >/dev/null
+    ok "Volume '$VOLUME' created"
+  fi
+}
+
+wait_for_n8n() {
+  command -v curl >/dev/null 2>&1 || { warn "curl not found; skipping health check."; return; }
+  info "Waiting for n8n at $HEALTH_URL ..."
+  local waited=0
+  until curl -fsS -o /dev/null "$HEALTH_URL" 2>/dev/null; do
+    if [ "$waited" -ge "$N8N_TIMEOUT" ]; then
+      warn "n8n did not answer within ${N8N_TIMEOUT}s. Check: bin/ez logs"
+      return 1
+    fi
+    sleep 2
+    waited=$((waited + 2))
+    printf '.'
+  done
+  [ "$waited" -gt 0 ] && printf '\n'
+  ok "n8n is up: $EDITOR_URL"
+}
+
+# ---------- codex bridge ----------
+BRIDGE_PID="$ROOT/.cache/codex-bridge.pid"
+BRIDGE_LOG="$ROOT/.cache/codex-bridge.log"
+
+env_value() { # prints KEY's value from .env, or nothing
+  [ -f "$ROOT/.env" ] || return 0
+  sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$ROOT/.env" | tail -1 | sed "s/^[\"']//; s/[\"']\$//"
+}
+
+bridge_pid() {
+  [ -f "$BRIDGE_PID" ] || return 1
+  local pid
+  pid="$(cat "$BRIDGE_PID")"
+  if kill -0 "$pid" 2>/dev/null && ps -p "$pid" -o command= | grep -q 'codex-bridge.js serve'; then
+    echo "$pid"
+  else
+    rm -f "$BRIDGE_PID"
+    return 1
+  fi
+}
+
+ensure_bridge_token() {
+  [ -n "$(env_value CODEX_BRIDGE_TOKEN)" ] && return 0
+  [ -f "$ROOT/.env" ] || die ".env not found. Copy .env.example to .env first."
+  local token
+  token="$(openssl rand -hex 32)"
+  if grep -q '^[[:space:]]*CODEX_BRIDGE_TOKEN[[:space:]]*=' "$ROOT/.env"; then
+    sed -i '' "s/^[[:space:]]*CODEX_BRIDGE_TOKEN[[:space:]]*=.*/CODEX_BRIDGE_TOKEN=$token/" "$ROOT/.env"
+  else
+    printf '\nCODEX_BRIDGE_TOKEN=%s\n' "$token" >> "$ROOT/.env"
+  fi
+  ok "Created CODEX_BRIDGE_TOKEN in .env (run 'bin/ez import' so n8n gets it too)"
+}
+
+bridge_start() {
+  command -v node >/dev/null 2>&1 || { warn "Node.js not found; the Codex bridge was not started."; return 0; }
+  if pid="$(bridge_pid)"; then ok "Codex bridge already running (pid $pid)"; return 0; fi
+  ensure_bridge_token
+  mkdir -p "$ROOT/.cache"
+  nohup node "$ROOT/bridge/codex-bridge.js" serve >>"$BRIDGE_LOG" 2>&1 &
+  echo $! >"$BRIDGE_PID"
+  sleep 1
+  if pid="$(bridge_pid)"; then
+    ok "Codex bridge running (pid $pid), log: .cache/codex-bridge.log"
+    node "$ROOT/bridge/codex-bridge.js" status >/dev/null 2>&1 || warn "Codex is not signed in for the bridge. Run: bin/ez codex-login"
+  else
+    warn "Codex bridge failed to start. Last log lines:"
+    tail -5 "$BRIDGE_LOG" >&2 || true
+    return 1
+  fi
+}
+
+bridge_stop() {
+  if pid="$(bridge_pid)"; then
+    kill "$pid" 2>/dev/null || true
+    rm -f "$BRIDGE_PID"
+    ok "Codex bridge stopped"
+  fi
+}
+
+bridge_status() {
+  if pid="$(bridge_pid)"; then ok "Codex bridge running (pid $pid)"; else warn "Codex bridge is not running"; fi
+  node "$ROOT/bridge/codex-bridge.js" status || true
+}
+
+cmd_bridge() {
+  case "${1:-status}" in
+    start)  bridge_start ;;
+    stop)   bridge_stop ;;
+    status) bridge_status ;;
+    logs)   tail -n 50 "$BRIDGE_LOG" 2>/dev/null || warn "No bridge log yet" ;;
+    *) die "Usage: bin/ez bridge start|stop|status|logs" ;;
+  esac
+}
+
+cmd_codex_login() {
+  command -v node >/dev/null 2>&1 || die "Node.js is required."
+  node "$ROOT/bridge/codex-bridge.js" login
+}
+
+# ---------- commands ----------
+cmd_start() {
+  require_cli
+  start_docker
+  ensure_volume
+  info "Starting compose services..."
+  compose up -d --remove-orphans
+  wait_for_n8n
+  bridge_start || true
+}
+
+cmd_stop() {
+  local quit=0
+  for arg in "$@"; do
+    case "$arg" in
+      --docker) quit=1 ;;
+      *) die "Unknown option for stop: $arg" ;;
+    esac
+  done
+
+  bridge_stop
+  require_cli
+  if docker_running; then
+    info "Stopping compose services..."
+    compose down --remove-orphans   # never -v: the data volume holds workflows and credentials
+    ok "Services stopped (volume '$VOLUME' kept)"
+  else
+    ok "Docker is not running; nothing to stop"
+  fi
+
+  if [ "$quit" -eq 1 ] && docker_running; then
+    local others
+    others="$(docker ps -q | wc -l | tr -d ' ')"
+    [ "$others" -gt 0 ] && warn "$others other container(s) are still running and will stop with Docker."
+    quit_docker
+  fi
+}
+
+cmd_restart() {
+  cmd_stop
+  cmd_start
+}
+
+cmd_status() {
+  require_cli
+  if docker_running; then
+    ok "Docker is running ($(docker version --format '{{.Server.Version}}' 2>/dev/null))"
+  else
+    warn "Docker is not running"
+    return 0
+  fi
+
+  if docker volume inspect "$VOLUME" >/dev/null 2>&1; then
+    ok "Volume '$VOLUME' exists"
+  else
+    warn "Volume '$VOLUME' is missing (bin/ez start creates it)"
+  fi
+
+  compose ps
+  if command -v curl >/dev/null 2>&1 && curl -fsS -o /dev/null "$HEALTH_URL" 2>/dev/null; then
+    ok "n8n is healthy: $EDITOR_URL"
+  else
+    warn "n8n is not answering at $HEALTH_URL"
+  fi
+}
+
+cmd_logs() {
+  require_cli
+  docker_running || die "Docker is not running."
+  compose logs --tail=200 "$@"
+}
+
+cmd_pull() {
+  require_cli
+  start_docker
+  compose pull
+  ok "Image pulled. Run 'bin/ez restart' to use it."
+}
+
+cmd_import() {
+  require_cli
+  docker_running || die "Docker is not running. Run: bin/ez start"
+  command -v node >/dev/null 2>&1 || die "Node.js is required to fill in the workflow templates."
+  local container
+  container="$(compose ps -q n8n 2>/dev/null)"
+  [ -n "$container" ] || die "n8n is not running. Run: bin/ez start"
+
+  local dir="$ROOT/.n8n-import" tmp="/tmp/ez-import"
+  # The rendered files hold real IDs and the bridge token: always remove both copies.
+  # Values are expanded now, because the trap runs after this function's locals are gone.
+  # shellcheck disable=SC2064
+  trap "rm -rf '$dir'; docker exec '$container' rm -rf '$tmp' >/dev/null 2>&1 || true" EXIT
+
+  info "Filling in workflow templates from .env..."
+  node "$ROOT/scripts/render-workflows.js"
+
+  # Stream through tar so the files belong to the container's n8n user.
+  docker exec "$container" rm -rf "$tmp"
+  tar -C "$dir" -cf - . | docker exec -i "$container" sh -c "mkdir -p '$tmp' && tar -C '$tmp' -xf -"
+
+  if docker exec "$container" test -f "$tmp/credentials/codex-bridge.json"; then
+    info "Importing the Codex bridge token credential..."
+    docker exec "$container" n8n import:credentials --input="$tmp/credentials/codex-bridge.json" 2>&1 | grep -iv 'error tracking\|license sdk'
+  fi
+
+  info "Importing workflows..."
+  docker exec "$container" n8n import:workflow --separate --input="$tmp/workflows" 2>&1 | grep -v '^Error tracking'
+
+  # n8n only runs a sub-workflow that is published. The scanner has no schedule or
+  # webhook, so publishing it starts nothing on its own. The sync stays unpublished.
+  info "Publishing the AI Invoice Scanner sub-workflow..."
+  docker exec "$container" n8n publish:workflow --id=aiInvoiceScanner 2>&1 | grep -iv 'error tracking\|license sdk\|changes will not take effect\|restart n8n'
+
+  info "Restarting n8n so the import and publish take effect..."
+  compose restart n8n >/dev/null
+  wait_for_n8n
+  ok "Imported. Open n8n to review: $EDITOR_URL"
+}
+
+usage() {
+  sed -n '3,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+main() {
+  local cmd="${1:-}"
+  [ $# -gt 0 ] && shift
+  case "$cmd" in
+    start)   cmd_start "$@" ;;
+    stop)    cmd_stop "$@" ;;
+    restart) cmd_restart "$@" ;;
+    status)  cmd_status "$@" ;;
+    logs)    cmd_logs "$@" ;;
+    pull)    cmd_pull "$@" ;;
+    import)  cmd_import "$@" ;;
+    bridge)  cmd_bridge "$@" ;;
+    codex-login) cmd_codex_login ;;
+    -h|--help|help|"") usage ;;
+    *) usage; die "Unknown command: $cmd" ;;
+  esac
+}
+
+main "$@"

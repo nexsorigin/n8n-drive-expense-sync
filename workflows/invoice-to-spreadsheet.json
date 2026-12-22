@@ -1,0 +1,2281 @@
+{
+  "id": "invoiceSyncAi001",
+  "name": "Invoice to Spreadsheet (AI Scanner)",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "b8089372-06bc-4f34-ba71-780c66d046e5",
+      "name": "Run Expense Synchronization",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        16976,
+        5040
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "fileFolder",
+        "searchMethod": "query",
+        "queryString": "={{ \"'\" + $json.id + \"' in parents and (mimeType = 'application/pdf' or mimeType contains 'image/') and trashed = false\" }}",
+        "returnAll": true,
+        "filter": {},
+        "options": {
+          "fields": [
+            "mimeType",
+            "id",
+            "name"
+          ]
+        }
+      },
+      "id": "0e424940-8651-4ccd-b808-613f158b3085",
+      "name": "List Invoice PDFs",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        17424,
+        4832
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "<GOOGLE_DRIVE_CREDENTIAL_ID>",
+          "name": "Google Drive account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "<GOOGLE_SHEETS_SPREADSHEET_ID>",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Business Registry",
+          "mode": "name"
+        },
+        "options": {}
+      },
+      "id": "1aabd44e-42ea-426b-bde3-6ef3aac70376",
+      "name": "Read Business Registry",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        17664,
+        4832
+      ],
+      "executeOnce": true,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "<GOOGLE_SHEETS_CREDENTIAL_ID>",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "<GOOGLE_SHEETS_SPREADSHEET_ID>",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Expenses",
+          "mode": "name"
+        },
+        "options": {
+          "dataLocationOnSheet": {
+            "values": {
+              "rangeDefinition": "specifyRange",
+              "headerRow": 3,
+              "firstDataRow": 4
+            }
+          }
+        }
+      },
+      "id": "5ef8665f-fe6c-4169-8231-14aba05026de",
+      "name": "Read Existing Expenses",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        17904,
+        4832
+      ],
+      "executeOnce": true,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "<GOOGLE_SHEETS_CREDENTIAL_ID>",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const files = $items('List Invoice PDFs');\nconst registry = $items('Read Business Registry').map(i => i.json);\nconst expenses = $items('Read Existing Expenses').map(i => i.json);\nconst auditRows = $items('Read Automation Audit Log').map(i => i.json || {});\nconst exceptionRows = $items('Read Exception Queue').map(i => i.json || {});\n\n// AI scan: files whose names do not follow Company|TIN|MMDDYY|Invoice|Cents are\n// sent to the \"AI Invoice Scanner\" workflow instead of straight to the exception queue.\nconst AI_SCAN_ENABLED = true;\nconst AI_SCANNABLE_TYPES = new Set(['application/pdf', 'image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/webp', 'image/heic', 'image/heif', 'image/tiff', 'image/bmp', 'image/x-ms-bmp']);\nconst AI_SCANNABLE_EXTENSIONS = new Set(['pdf', 'jpg', 'jpeg', 'png', 'gif', 'webp', 'heic', 'heif', 'tif', 'tiff', 'bmp']);\nconst sheetText = value => String(value ?? '').trim().replace(/^'/, '');\n\n// Files already inserted from an earlier AI scan (the audit log keeps the Drive file ID).\nconst aiInsertedByFile = new Map();\nfor (const row of auditRows) {\n  const fileId = sheetText(row['Source File ID']);\n  const tin = sheetText(row['TIN']);\n  const invoiceNumber = sheetText(row['Invoice Number']);\n  if (fileId && tin && invoiceNumber && sheetText(row['Status']).startsWith('Inserted')) {\n    aiInsertedByFile.set(fileId, { tin, invoiceNumber });\n  }\n}\n// Files whose earlier AI scan needed review are not scanned (and billed) again.\nconst aiReviewedFiles = new Set(\n  exceptionRows\n    .filter(row => sheetText(row['Status']) === 'AI Scan — Needs Review')\n    .map(row => sheetText(row['Source File ID']))\n    .filter(Boolean)\n);\n\nfunction routeFilenameFailure(out, reason, mimeType, extension) {\n  out.filenameReason = reason;\n  out.reason = reason;\n  if (!AI_SCAN_ENABLED) return out;\n  if (!AI_SCANNABLE_TYPES.has(mimeType) && !AI_SCANNABLE_EXTENSIONS.has(extension)) {\n    out.reason = reason + '. The AI scanner cannot read this file type; convert it to PDF, JPEG or PNG.';\n    return out;\n  }\n  const prior = aiInsertedByFile.get(out.sourceFileId);\n  if (prior && expenses.some(r => sheetText(r['Tax Identifier Number']) === prior.tin && sheetText(r['Invoice Number']) === prior.invoiceNumber)) {\n    Object.assign(out, {\n      tin: prior.tin,\n      invoiceNumber: prior.invoiceNumber,\n      status: 'Duplicate — skipped',\n      route: 'duplicate',\n      reason: 'Already recorded from an earlier AI scan of this file'\n    });\n    return out;\n  }\n  if (aiReviewedFiles.has(out.sourceFileId)) {\n    out.status = 'AI Scan — Needs Review';\n    out.reason = reason + '. An earlier AI scan of this file needed review, so it was not scanned again. Rename the file to Company|TIN|MMDDYY|Invoice|Cents, or delete its \"AI Scan — Needs Review\" rows in the Exception Queue to scan it again.';\n    return out;\n  }\n  out.route = 'scan';\n  out.status = 'AI scan pending';\n  return out;\n}\n\nconst clean = value => String(value ?? '').trim();\nconst titleKey = value => clean(value).replace(/\\s+/g, ' ').toLowerCase();\nconst digits = /^\\d+$/;\n\nfunction parseDate(raw) {\n  if (!/^\\d{6}$/.test(raw)) return null;\n  const month = Number(raw.slice(0, 2));\n  const day = Number(raw.slice(2, 4));\n  const year = 2000 + Number(raw.slice(4, 6));\n  const d = new Date(Date.UTC(year, month - 1, day));\n  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) return null;\n  return {\n    iso: `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,\n    sheet: `${String(month).padStart(2, '0')}/${String(day).padStart(2, '0')}/${year}`\n  };\n}\n\nconst results = [];\nfor (const item of files) {\n  const file = item.json || {};\n  const filename = clean(file.name || file.Name);\n  const sourceFileId = clean(file.id || file.fileId);\n  const mimeType = clean(file.mimeType).toLowerCase();\n  const extension = (filename.match(/\\.([^.]+)$/)?.[1] || '').toLowerCase();\n  const supportedExtensions = new Set(['pdf', 'jpg', 'jpeg', 'png', 'gif', 'webp', 'heic', 'heif', 'tif', 'tiff', 'bmp']);\n  const isSupportedFile = mimeType === 'application/pdf' || mimeType.startsWith('image/') || supportedExtensions.has(extension);\n  const base = filename.replace(/\\.[^.]+$/, '');\n  const parts = base.split('|');\n  const out = {\n    processingTimestamp: new Date().toISOString(),\n    sourceFileId,\n    originalFilename: filename,\n    sourceCreatedTime: clean(file.createdTime),\n    sourceModifiedTime: clean(file.modifiedTime),\n    status: 'Needs Review',\n    route: 'exception',\n    reason: ''\n  };\n\n  if (!filename || !isSupportedFile) { out.reason = 'Unsupported file type; expected PDF or image'; results.push({json: out}); continue; }\n  if (parts.length !== 5 || parts.some(v => clean(v) === '')) { results.push({json: routeFilenameFailure(out, 'Filename must contain exactly five non-empty fields', mimeType, extension)}); continue; }\n\n  const [supplierTitleRaw, tinRaw, dateRaw, invoiceNumberRaw, amountRaw] = parts.map(clean);\n  Object.assign(out, {supplierTitleRaw, tin: String(tinRaw), invoiceDateRaw: dateRaw, invoiceNumber: String(invoiceNumberRaw), amountRaw});\n\n  if (!digits.test(tinRaw)) { results.push({json: routeFilenameFailure(out, 'TIN must contain digits only', mimeType, extension)}); continue; }\n  if (!digits.test(amountRaw)) { results.push({json: routeFilenameFailure(out, 'Amount must contain digits only with the final two digits representing centavos', mimeType, extension)}); continue; }\n  const parsedDate = parseDate(dateRaw);\n  if (!parsedDate) { results.push({json: routeFilenameFailure(out, 'Invoice date must be a valid MMDDYY value', mimeType, extension)}); continue; }\n  const paddedAmount = amountRaw.padStart(3, '0');\n  const amountCents = Number(paddedAmount);\n  if (!Number.isSafeInteger(amountCents) || amountCents < 0) { results.push({json: routeFilenameFailure(out, 'Amount is outside the supported range', mimeType, extension)}); continue; }\n  out.invoiceDate = parsedDate.iso;\n  out.invoiceDateIso = parsedDate.iso;\n  out.amount = amountCents / 100;\n\n  // Business Registry enrichment is optional. A missing, incomplete, or\n  // non-unique TIN match must not prevent a valid expense from being inserted.\n  const registryMatches = registry.filter(r => clean(r['Tax Identifier Number']) === tinRaw);\n  out.businessRegistryStatus = registryMatches.length === 1\n    ? 'matched'\n    : registryMatches.length === 0\n      ? 'not-found'\n      : 'multiple-matches';\n  if (registryMatches.length === 1) {\n    const registryRow = registryMatches[0];\n    out.registeredBusinessName = clean(registryRow['Registered Business Name']);\n    out.category = clean(registryRow['Category']);\n  } else {\n    out.registeredBusinessName = '';\n    out.category = '';\n  }\n\n  const duplicates = expenses.filter(r => clean(r['Tax Identifier Number']) === tinRaw && clean(r['Invoice Number']) === invoiceNumberRaw);\n  if (duplicates.length > 0) {\n    out.status = 'Duplicate — skipped';\n    out.route = 'duplicate';\n    out.reason = 'Existing expense has the same TIN and invoice number';\n    results.push({json: out});\n    continue;\n  }\n\n  out.status = 'Filename-derived — unverified';\n  out.route = 'insert';\n  out.description = '';\n  out.clientFormula = '=IFERROR(VLOOKUP(INDEX(B:B,ROW()),\\'Business Registry\\'!A:D,2,FALSE),\"\")';\n  out.categoryFormula = '=IFERROR(VLOOKUP(INDEX(B:B,ROW()),\\'Business Registry\\'!A:D,3,FALSE),\"\")';\n  results.push({json: out});\n}\nreturn results;"
+      },
+      "id": "1e54cc72-403c-44e1-aa61-fe137b43c92d",
+      "name": "Parse Validate Match and Deduplicate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        18660,
+        4832
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "insert-condition",
+              "leftValue": "={{ $json.route }}",
+              "rightValue": "insert",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a05541de-5741-4230-9753-955c2d7a2b43",
+      "name": "Valid New Expense?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        19860,
+        4832
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "<GOOGLE_SHEETS_SPREADSHEET_ID>",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Expenses",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Date": "={{ $json.invoiceDate }}",
+            "Tax Identifier Number": "={{ \"'\" + String($json.tin ?? '') }}",
+            "Invoice Number": "={{ \"'\" + String($json.invoiceNumber ?? '') }}",
+            "Client": "={{ $json.clientFormula }}",
+            "Description": "={{ $json.description ?? '' }}",
+            "Category": "={{ $json.categoryFormula }}",
+            "Amount": "={{ $json.amount }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Date",
+              "displayName": "Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Tax Identifier Number",
+              "displayName": "Tax Identifier Number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Invoice Number",
+              "displayName": "Invoice Number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Client",
+              "displayName": "Client",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Description",
+              "displayName": "Description",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Category",
+              "displayName": "Category",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Amount",
+              "displayName": "Amount",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {
+          "cellFormat": "USER_ENTERED",
+          "locationDefine": {
+            "values": {
+              "headerRow": 3
+            }
+          }
+        }
+      },
+      "id": "1d3273a6-71cd-4dec-a431-ddcc45ec8691",
+      "name": "Append Expense",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        20132,
+        4704
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "<GOOGLE_SHEETS_CREDENTIAL_ID>",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "duplicate-condition",
+              "leftValue": "={{ $json.route }}",
+              "rightValue": "duplicate",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "b4b53b51-5ebd-48a6-8af0-676f7abf0e9b",
+      "name": "Duplicate?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        20132,
+        4944
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "<GOOGLE_SHEETS_SPREADSHEET_ID>",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Automation Audit Log",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Processing Timestamp": "={{ $json.processingTimestamp }}",
+            "Source File ID": "={{ $json.sourceFileId }}",
+            "Original Filename": "={{ $json.originalFilename }}",
+            "TIN": "={{ \"'\" + String($json.tin ?? '') }}",
+            "Invoice Number": "={{ \"'\" + String($json.invoiceNumber ?? '') }}",
+            "Invoice Date": "={{ $json.invoiceDate }}",
+            "Amount": "={{ $json.amount }}",
+            "Status": "={{ $json.status }}",
+            "Expenses Row": "={{ $json.expensesRow }}",
+            "Message": "={{ $json.reason }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Processing Timestamp",
+              "displayName": "Processing Timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Source File ID",
+              "displayName": "Source File ID",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Original Filename",
+              "displayName": "Original Filename",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "TIN",
+              "displayName": "TIN",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Invoice Number",
+              "displayName": "Invoice Number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Invoice Date",
+              "displayName": "Invoice Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Amount",
+              "displayName": "Amount",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Status",
+              "displayName": "Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Expenses Row",
+              "displayName": "Expenses Row",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Message",
+              "displayName": "Message",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {
+          "cellFormat": "USER_ENTERED"
+        }
+      },
+      "id": "23127627-da21-4ae4-98bb-726ca360d402",
+      "name": "Append Processing Audit",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        20388,
+        4704
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "<GOOGLE_SHEETS_CREDENTIAL_ID>",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "<GOOGLE_SHEETS_SPREADSHEET_ID>",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Automation Audit Log",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Processing Timestamp": "={{ $json.processingTimestamp }}",
+            "Source File ID": "={{ $json.sourceFileId }}",
+            "Original Filename": "={{ $json.originalFilename }}",
+            "TIN": "={{ \"'\" + String($json.tin ?? '') }}",
+            "Invoice Number": "={{ \"'\" + String($json.invoiceNumber ?? '') }}",
+            "Invoice Date": "={{ $json.invoiceDate }}",
+            "Amount": "={{ $json.amount }}",
+            "Status": "={{ $json.status }}",
+            "Expenses Row": "",
+            "Message": "={{ $json.reason }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Processing Timestamp",
+              "displayName": "Processing Timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Source File ID",
+              "displayName": "Source File ID",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Original Filename",
+              "displayName": "Original Filename",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "TIN",
+              "displayName": "TIN",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Invoice Number",
+              "displayName": "Invoice Number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Invoice Date",
+              "displayName": "Invoice Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Amount",
+              "displayName": "Amount",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Status",
+              "displayName": "Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Expenses Row",
+              "displayName": "Expenses Row",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Message",
+              "displayName": "Message",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {
+          "cellFormat": "USER_ENTERED"
+        }
+      },
+      "id": "2f6193d7-fa24-4442-9695-a24b52a123bb",
+      "name": "Log Duplicate Skip",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        20388,
+        4896
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "<GOOGLE_SHEETS_CREDENTIAL_ID>",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "<GOOGLE_SHEETS_SPREADSHEET_ID>",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Automation Exception Queue",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Processing Timestamp": "={{ $json.processingTimestamp }}",
+            "Source File ID": "={{ $json.sourceFileId }}",
+            "Original Filename": "={{ $json.originalFilename }}",
+            "Status": "={{ $json.status }}",
+            "Reason": "={{ $json.reason }}",
+            "TIN": "={{ \"'\" + String($json.tin ?? '') }}",
+            "Invoice Number": "={{ \"'\" + String($json.invoiceNumber ?? '') }}",
+            "Invoice Date": "={{ $json.invoiceDate }}",
+            "Amount": "={{ $json.amount }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Processing Timestamp",
+              "displayName": "Processing Timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Source File ID",
+              "displayName": "Source File ID",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Original Filename",
+              "displayName": "Original Filename",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Status",
+              "displayName": "Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Reason",
+              "displayName": "Reason",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "TIN",
+              "displayName": "TIN",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Invoice Number",
+              "displayName": "Invoice Number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Invoice Date",
+              "displayName": "Invoice Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Amount",
+              "displayName": "Amount",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {
+          "cellFormat": "USER_ENTERED"
+        }
+      },
+      "id": "f2df19ba-a538-4e11-8706-48c4ba54486a",
+      "name": "Append Review Exception",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        20388,
+        5056
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "<GOOGLE_SHEETS_CREDENTIAL_ID>",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "<GOOGLE_SHEETS_SPREADSHEET_ID>",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Expenses",
+          "mode": "name"
+        },
+        "options": {
+          "dataLocationOnSheet": {
+            "values": {
+              "rangeDefinition": "specifyRange",
+              "headerRow": 3,
+              "firstDataRow": 4
+            }
+          }
+        }
+      },
+      "id": "405140dd-b7ce-4b4a-809f-cd0df06764cd",
+      "name": "Read Back Expenses",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        17632,
+        4624
+      ],
+      "executeOnce": true,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "<GOOGLE_SHEETS_CREDENTIAL_ID>",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const clean = value => String(value ?? '').trim();\nconst money = value => {\n  const parsed = Number(String(value ?? '').replace(/[^0-9.-]/g, ''));\n  return Number.isFinite(parsed) ? parsed : null;\n};\nconst rows = $input.all().map(i => i.json);\nconst expected = $items('Combine Parsed and Scanned')\n  .map(i => i.json)\n  .filter(j => j.route === 'insert');\n\nreturn expected.map(item => {\n  const matches = rows.filter(row =>\n    clean(row['Tax Identifier Number']) === clean(item.tin) &&\n    clean(row['Invoice Number']) === clean(item.invoiceNumber)\n  );\n  const exact = matches.filter(row =>\n    clean(row['Date']) === clean(item.invoiceDate) &&\n    money(row['Amount']) === Number(item.amount) &&\n    clean(row['Client']) === clean(item.registeredBusinessName) &&\n    clean(row['Category']) === clean(item.category) &&\n    clean(row['Description']) === clean(item.description)\n  );\n  const ok = matches.length === 1 && exact.length === 1;\n  return {\n    json: {\n      ...item,\n      writeVerified: ok,\n      status: ok ? (item.aiScanned ? 'Inserted (AI scan) — readback verified' : 'Inserted — readback verified') : 'Needs Review',\n      reason: ok ? (item.aiScanned ? `Expense read by AI scan, inserted and verified by readback. ${item.reason}` : 'Expense row inserted and verified by readback') : `Write verification failed: ${matches.length} matching row(s), ${exact.length} exact match(es)`,\n      expensesRow: exact[0]?.row_number ?? exact[0]?.rowNumber ?? matches[0]?.row_number ?? matches[0]?.rowNumber ?? ''\n    }\n  };\n});"
+      },
+      "id": "4a59862f-a392-47ab-869c-db389f907528",
+      "name": "Verify Insertions",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        17888,
+        4624
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "verified-condition",
+              "leftValue": "={{ $json.writeVerified }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "da62c504-f498-4bac-a289-3b2e6838880a",
+      "name": "Write Verified?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        18144,
+        4624
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "fileFolder",
+        "searchMethod": "query",
+        "queryString": "'<GOOGLE_DRIVE_RECEIPT_FOLDER_ID>' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
+        "returnAll": true,
+        "filter": {},
+        "options": {}
+      },
+      "id": "26f061ce-3511-4c36-b364-c684d550e642",
+      "name": "List Year Folders",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        16976,
+        4832
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "<GOOGLE_DRIVE_CREDENTIAL_ID>",
+          "name": "Google Drive account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "fileFolder",
+        "searchMethod": "query",
+        "queryString": "={{ \"'\" + $json.id + \"' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false\" }}",
+        "returnAll": true,
+        "filter": {},
+        "options": {}
+      },
+      "id": "165167d5-daba-4faf-a1f5-d2085090bc78",
+      "name": "List Month Folders",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        17200,
+        4832
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "<GOOGLE_DRIVE_CREDENTIAL_ID>",
+          "name": "Google Drive account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const files = $items('List Invoice PDFs').map(i => i.json || {});\nconst expenses = $items('Read Existing Expenses').map(i => i.json || {});\nconst clean = value => String(value ?? '').trim();\nconst key = (tin, invoice) => `${clean(tin)}\\u0000${clean(invoice)}`;\n\n// Refuse destructive reconciliation when Drive discovery unexpectedly returns\n// no PDF or image files. This prevents an OAuth/search outage from clearing the sheet.\nconst realFiles = files.filter(file => clean(file.id || file.fileId) && clean(file.name || file.Name));\nif (realFiles.length === 0) {\n  throw new Error('Removal reconciliation stopped: Drive discovery returned no invoice PDF or image files');\n}\n\nconst driveKeys = new Set();\nconst filenameKeyedFiles = new Set();\nfor (const file of realFiles) {\n  const filename = clean(file.name || file.Name);\n  const mimeType = clean(file.mimeType).toLowerCase();\n  const extension = (filename.match(/\\.([^.]+)$/)?.[1] || '').toLowerCase();\n  const supportedExtensions = new Set(['pdf', 'jpg', 'jpeg', 'png', 'gif', 'webp', 'heic', 'heif', 'tif', 'tiff', 'bmp']);\n  const isSupportedFile = mimeType === 'application/pdf' || mimeType.startsWith('image/') || supportedExtensions.has(extension);\n  if (!isSupportedFile) continue;\n  const parts = filename.replace(/\\.[^.]+$/, '').split('|').map(clean);\n  if (parts.length !== 5) continue;\n  const tin = parts[1];\n  const invoiceNumber = parts[3];\n  if (tin && invoiceNumber) { driveKeys.add(key(tin, invoiceNumber)); filenameKeyedFiles.add(clean(file.id || file.fileId)); }\n}\n\n// Files without a conventional name were read by the AI scanner. Their TIN and\n// Invoice Number live in the audit log, keyed by Drive file ID, not in the filename.\nconst sheetText = value => clean(value).replace(/^'/, '');\nconst currentFileIds = new Set(realFiles.map(file => clean(file.id || file.fileId)));\nfor (const row of $items('Read Automation Audit Log').map(i => i.json || {})) {\n  const fileId = sheetText(row['Source File ID']);\n  if (!fileId || !currentFileIds.has(fileId) || filenameKeyedFiles.has(fileId)) continue;\n  if (!sheetText(row['Status']).startsWith('Inserted')) continue;\n  const tin = sheetText(row['TIN']);\n  const invoiceNumber = sheetText(row['Invoice Number']);\n  if (tin && invoiceNumber) driveKeys.add(key(tin, invoiceNumber));\n}\n\nif (driveKeys.size === 0) {\n  throw new Error('Removal reconciliation stopped: no valid TIN and Invoice Number pairs were found in Drive filenames');\n}\n\nconst candidates = expenses\n  .map(row => ({\n    processingTimestamp: new Date().toISOString(),\n    expensesRow: Number(row.row_number),\n    tin: clean(row['Tax Identifier Number']),\n    invoiceNumber: clean(row['Invoice Number']),\n    invoiceDate: clean(row['Date']),\n    amount: row['Amount'] ?? '',\n    status: 'Removal pending',\n    reason: 'No matching TIN and Invoice Number exists in Drive'\n  }))\n  .filter(row => Number.isInteger(row.expensesRow) && row.expensesRow >= 4 && row.tin && row.invoiceNumber)\n  .filter(row => !driveKeys.has(key(row.tin, row.invoiceNumber)))\n  .sort((a, b) => b.expensesRow - a.expensesRow);\n\n// Require review instead of permitting an unexpectedly large bulk deletion.\nconst managedRows = expenses.filter(row => clean(row['Tax Identifier Number']) && clean(row['Invoice Number'])).length;\nconst bulkLimit = Math.max(10, Math.ceil(managedRows * 0.25));\nif (candidates.length > bulkLimit) {\n  throw new Error(`Removal reconciliation stopped: ${candidates.length} candidate rows exceed the safety limit of ${bulkLimit}`);\n}\n\nreturn candidates.map(json => ({ json }));"
+      },
+      "id": "06b9efbd-657a-4c2e-a7e7-11910bb26d9f",
+      "name": "Identify Removed Drive Expenses",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        18660,
+        5280
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "delete",
+        "documentId": {
+          "__rl": true,
+          "value": "<GOOGLE_SHEETS_SPREADSHEET_ID>",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Expenses",
+          "mode": "name"
+        },
+        "startIndex": "={{ $json.expensesRow }}"
+      },
+      "id": "59ff409f-c251-46d4-b5a1-9fad72beac8b",
+      "name": "Delete Expense Row",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        18916,
+        5280
+      ],
+      "alwaysOutputData": true,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "<GOOGLE_SHEETS_CREDENTIAL_ID>",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "<GOOGLE_SHEETS_SPREADSHEET_ID>",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Expenses",
+          "mode": "name"
+        },
+        "options": {
+          "dataLocationOnSheet": {
+            "values": {
+              "rangeDefinition": "specifyRange",
+              "headerRow": 3,
+              "firstDataRow": 4
+            }
+          }
+        }
+      },
+      "id": "55c9d751-f2a7-470c-832f-4e67b18488f9",
+      "name": "Read Expenses After Removals",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        19172,
+        5280
+      ],
+      "executeOnce": true,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "<GOOGLE_SHEETS_CREDENTIAL_ID>",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const candidates = $items('Identify Removed Drive Expenses').map(i => i.json || {});\nconst remaining = $items('Read Expenses After Removals').map(i => i.json || {});\nconst clean = value => String(value ?? '').trim();\nconst key = (tin, invoice) => `${clean(tin)}\\u0000${clean(invoice)}`;\nconst remainingKeys = new Set(\n  remaining\n    .map(row => key(row['Tax Identifier Number'], row['Invoice Number']))\n    .filter(value => value !== '\\u0000')\n);\n\nreturn candidates.map(candidate => {\n  const removalVerified = !remainingKeys.has(key(candidate.tin, candidate.invoiceNumber));\n  return {\n    json: {\n      ...candidate,\n      processingTimestamp: new Date().toISOString(),\n      removalVerified,\n      status: removalVerified ? 'Removed — source missing' : 'Removal verification failed',\n      reason: removalVerified\n        ? 'Expense removed because no matching TIN and Invoice Number exists in Drive'\n        : 'Expense remained after the spreadsheet row deletion attempt'\n    }\n  };\n});"
+      },
+      "id": "47b888e5-14fb-47d8-bc40-7f45328e2f06",
+      "name": "Verify Removed Expenses",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        19428,
+        5280
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "removal-verified-condition",
+              "leftValue": "={{ $json.removalVerified }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "2be4c522-23cd-4b37-96a7-80bfb555e5b8",
+      "name": "Removal Verified?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        19684,
+        5280
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "<GOOGLE_SHEETS_SPREADSHEET_ID>",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Automation Audit Log",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Processing Timestamp": "={{ $json.processingTimestamp }}",
+            "Source File ID": "",
+            "Original Filename": "",
+            "TIN": "={{ \"'\" + String($json.tin ?? '') }}",
+            "Invoice Number": "={{ \"'\" + String($json.invoiceNumber ?? '') }}",
+            "Invoice Date": "={{ $json.invoiceDate }}",
+            "Amount": "={{ $json.amount }}",
+            "Status": "={{ $json.status }}",
+            "Expenses Row": "={{ $json.expensesRow }}",
+            "Message": "={{ $json.reason }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Processing Timestamp",
+              "displayName": "Processing Timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Source File ID",
+              "displayName": "Source File ID",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Original Filename",
+              "displayName": "Original Filename",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "TIN",
+              "displayName": "TIN",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Invoice Number",
+              "displayName": "Invoice Number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Invoice Date",
+              "displayName": "Invoice Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Amount",
+              "displayName": "Amount",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Status",
+              "displayName": "Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Expenses Row",
+              "displayName": "Expenses Row",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Message",
+              "displayName": "Message",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {
+          "cellFormat": "USER_ENTERED"
+        }
+      },
+      "id": "7228fb67-c272-4151-b5ca-f9fbd701ccd6",
+      "name": "Append Removal Audit",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        19940,
+        5200
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "<GOOGLE_SHEETS_CREDENTIAL_ID>",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "<GOOGLE_SHEETS_SPREADSHEET_ID>",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Automation Exception Queue",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Processing Timestamp": "={{ $json.processingTimestamp }}",
+            "Source File ID": "",
+            "Original Filename": "",
+            "Status": "={{ $json.status }}",
+            "Reason": "={{ $json.reason }}",
+            "TIN": "={{ \"'\" + String($json.tin ?? '') }}",
+            "Invoice Number": "={{ \"'\" + String($json.invoiceNumber ?? '') }}",
+            "Invoice Date": "={{ $json.invoiceDate }}",
+            "Amount": "={{ $json.amount }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Processing Timestamp",
+              "displayName": "Processing Timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Source File ID",
+              "displayName": "Source File ID",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Original Filename",
+              "displayName": "Original Filename",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Status",
+              "displayName": "Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Reason",
+              "displayName": "Reason",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "TIN",
+              "displayName": "TIN",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Invoice Number",
+              "displayName": "Invoice Number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Invoice Date",
+              "displayName": "Invoice Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Amount",
+              "displayName": "Amount",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {
+          "cellFormat": "USER_ENTERED"
+        }
+      },
+      "id": "6d43f147-bcb0-483b-b1b8-0e5b988cb573",
+      "name": "Append Removal Exception",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        19940,
+        5360
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "<GOOGLE_SHEETS_CREDENTIAL_ID>",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://sheets.googleapis.com/v4/spreadsheets/<GOOGLE_SHEETS_SPREADSHEET_ID>:batchUpdate",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleSheetsOAuth2Api",
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={\"requests\":[{\"repeatCell\":{\"range\":{\"sheetId\":<EXPENSES_SHEET_GID>,\"startRowIndex\":3,\"startColumnIndex\":0,\"endColumnIndex\":1},\"cell\":{\"userEnteredFormat\":{\"numberFormat\":{\"type\":\"DATE\",\"pattern\":\"yyyy-mm-dd\"}}},\"fields\":\"userEnteredFormat.numberFormat\"}},{\"repeatCell\":{\"range\":{\"sheetId\":<EXPENSES_SHEET_GID>,\"startRowIndex\":3,\"startColumnIndex\":6,\"endColumnIndex\":7},\"cell\":{\"userEnteredFormat\":{\"numberFormat\":{\"type\":\"CURRENCY\",\"pattern\":\"₱#,##0.00\"}}},\"fields\":\"userEnteredFormat.numberFormat\"}}]}",
+        "options": {}
+      },
+      "id": "0cba438a-a2d1-435d-ad37-6430650c315a",
+      "name": "Ensure Expense Date and Amount Formats",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        16720,
+        4832
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "<GOOGLE_SHEETS_CREDENTIAL_ID>",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "<GOOGLE_SHEETS_SPREADSHEET_ID>",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Automation Audit Log",
+          "mode": "name"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        18160,
+        4832
+      ],
+      "id": "ai-sync-read-automation-audit-log",
+      "name": "Read Automation Audit Log",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "<GOOGLE_SHEETS_CREDENTIAL_ID>",
+          "name": "Google Sheets account"
+        }
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "<GOOGLE_SHEETS_SPREADSHEET_ID>",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Automation Exception Queue",
+          "mode": "name"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        18400,
+        4832
+      ],
+      "id": "ai-sync-read-exception-queue",
+      "name": "Read Exception Queue",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "<GOOGLE_SHEETS_CREDENTIAL_ID>",
+          "name": "Google Sheets account"
+        }
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "ai-scan-condition",
+              "leftValue": "={{ $json.route }}",
+              "rightValue": "scan",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        18900,
+        4832
+      ],
+      "id": "ai-sync-needs-ai-scan",
+      "name": "Needs AI Scan?"
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "aiInvoiceScanner",
+          "mode": "id"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "fileId": "={{ $json.sourceFileId }}",
+            "fileName": "={{ $json.originalFilename }}",
+            "mimeType": "={{ $('List Invoice PDFs').all().find(f => f.json.id === $json.sourceFileId)?.json.mimeType ?? '' }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "fileId",
+              "displayName": "fileId",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "fileName",
+              "displayName": "fileName",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "mimeType",
+              "displayName": "mimeType",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        19140,
+        4640
+      ],
+      "id": "ai-sync-scan-invoice",
+      "name": "Scan Invoice with AI",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Turns \"AI Invoice Scanner\" results into the same items the filename parser produces:\n// route 'insert' (new expense), 'duplicate', or 'exception' (Exception Queue).\nconst parsed = $items('Parse Validate Match and Deduplicate').map(i => i.json);\nconst registry = $items('Read Business Registry').map(i => i.json);\nconst expenses = $items('Read Existing Expenses').map(i => i.json);\nconst scans = $input.all().map(i => i.json || {});\n\nconst clean = value => String(value ?? '').trim();\nconst key = (tin, invoice) => `${clean(tin)}\\u0000${clean(invoice)}`;\n\nconst scanByFileId = new Map(scans.filter(s => s.fileId).map(s => [clean(s.fileId), s]));\nconst scannerError = scans.find(s => s.error);\nconst scannerErrorText = scannerError ? clean(scannerError.error.message || JSON.stringify(scannerError.error)) : '';\n\n// TIN + Invoice Number pairs already in the sheet, or being inserted in this run from filenames.\nconst existingKeys = new Set(expenses.map(r => key(r['Tax Identifier Number'], r['Invoice Number'])));\nconst claimedKeys = new Set(parsed.filter(p => p.route === 'insert').map(p => key(p.tin, p.invoiceNumber)));\n\nconst results = [];\nfor (const item of parsed.filter(p => p.route === 'scan')) {\n  const out = { ...item, processingTimestamp: new Date().toISOString(), aiScanned: true };\n  const filenameNote = `Filename is not Company|TIN|MMDDYY|Invoice|Cents (${item.filenameReason}).`;\n  const scan = scanByFileId.get(clean(item.sourceFileId));\n\n  if (!scan) {\n    Object.assign(out, {\n      route: 'exception',\n      status: 'AI Scan — Failed',\n      reason: `${filenameNote} The AI scanner returned no result${scannerErrorText ? `: ${scannerErrorText}` : ''}. It will be retried on the next run.`\n    });\n    results.push({ json: out });\n    continue;\n  }\n\n  const f = scan.fields || {};\n  Object.assign(out, {\n    tin: clean(f.tin),\n    invoiceNumber: clean(f.invoiceNumber),\n    invoiceDate: clean(f.invoiceDate),\n    invoiceDateIso: clean(f.invoiceDate),\n    amount: f.amount ?? '',\n    description: clean(f.description),\n    aiSellerName: clean(f.sellerName),\n    aiConfidence: clean(f.confidence),\n    aiSuggestedFilename: clean(scan.suggestedFilename)\n  });\n\n  if (scan.status !== 'ok') {\n    const issues = (scan.issues || []).length ? ` Issues: ${scan.issues.join(' ')}` : '';\n    Object.assign(out, {\n      route: 'exception',\n      // Failed scans are retried next run; scans that need review are not re-billed.\n      status: scan.status === 'error' ? 'AI Scan — Failed' : 'AI Scan — Needs Review',\n      reason: `${filenameNote} AI scan ${scan.status.replace('_', ' ')}: ${scan.reason}${issues}`\n    });\n    results.push({ json: out });\n    continue;\n  }\n\n  // Business Registry enrichment, exactly as for filename-derived expenses.\n  const registryMatches = registry.filter(r => clean(r['Tax Identifier Number']) === out.tin);\n  out.businessRegistryStatus = registryMatches.length === 1 ? 'matched' : registryMatches.length === 0 ? 'not-found' : 'multiple-matches';\n  out.registeredBusinessName = registryMatches.length === 1 ? clean(registryMatches[0]['Registered Business Name']) : '';\n  out.category = registryMatches.length === 1 ? clean(registryMatches[0]['Category']) : '';\n\n  const k = key(out.tin, out.invoiceNumber);\n  if (existingKeys.has(k) || claimedKeys.has(k)) {\n    Object.assign(out, {\n      route: 'duplicate',\n      status: 'Duplicate — skipped',\n      reason: existingKeys.has(k)\n        ? 'Existing expense has the same TIN and invoice number (read by AI scan)'\n        : 'Another file in this run has the same TIN and invoice number (read by AI scan)'\n    });\n    results.push({ json: out });\n    continue;\n  }\n\n  claimedKeys.add(k);\n  Object.assign(out, {\n    route: 'insert',\n    status: 'AI-scanned — unverified',\n    reason: `Seller: ${out.aiSellerName || 'unknown'}; confidence: ${out.aiConfidence}. Suggested filename: ${out.aiSuggestedFilename}`,\n    clientFormula: '=IFERROR(VLOOKUP(INDEX(B:B,ROW()),\\'Business Registry\\'!A:D,2,FALSE),\"\")',\n    categoryFormula: '=IFERROR(VLOOKUP(INDEX(B:B,ROW()),\\'Business Registry\\'!A:D,3,FALSE),\"\")'\n  });\n  results.push({ json: out });\n}\nreturn results;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        19380,
+        4640
+      ],
+      "id": "ai-sync-apply-scan",
+      "name": "Apply AI Scan Results"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.1,
+      "position": [
+        19620,
+        4832
+      ],
+      "id": "ai-sync-combine",
+      "name": "Combine Parsed and Scanned"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Renames AI-scanned files to Company|TIN|MMDDYY|Invoice|Cents.ext once their\n// expense row is verified, so later runs read them from the filename.\n// The new name must parse back (with the same rules as the filename parser) to\n// exactly the TIN, invoice number, date and amount that were inserted; otherwise\n// the file keeps its name: a mismatched name would be inserted again next run.\nconst clean = value => String(value ?? '').trim();\nconst digits = /^\\d+$/;\n\nfunction parseDate(raw) {\n  if (!/^\\d{6}$/.test(raw)) return null;\n  const month = Number(raw.slice(0, 2));\n  const day = Number(raw.slice(2, 4));\n  const year = 2000 + Number(raw.slice(4, 6));\n  const d = new Date(Date.UTC(year, month - 1, day));\n  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) return null;\n  return year + '-' + String(month).padStart(2, '0') + '-' + String(day).padStart(2, '0');\n}\n\nfunction roundTripProblem(item, name) {\n  if (!name) return 'the scan did not produce a complete filename';\n  const ext = (clean(item.originalFilename).match(/\\.[^.]+$/)?.[0] || '').toLowerCase();\n  if (!ext || !name.toLowerCase().endsWith(ext)) return 'the new name would change the file extension';\n  const parts = name.slice(0, -ext.length).split('|');\n  if (parts.length !== 5 || parts.some(v => clean(v) === '')) return 'the seller name or invoice number cannot be written as a filename field';\n  const [, tin, date, invoiceNumber, cents] = parts.map(clean);\n  if (!digits.test(tin) || tin !== clean(item.tin)) return 'the TIN would not read back the same';\n  if (invoiceNumber !== clean(item.invoiceNumber)) return 'the invoice number contains characters a filename field cannot hold (| / \\\\)';\n  if (parseDate(date) !== clean(item.invoiceDate)) return 'the invoice date would not read back the same';\n  if (!digits.test(cents) || Number(cents) !== Math.round(Number(item.amount) * 100)) return 'the amount would not read back the same';\n  return '';\n}\n\nconst results = [];\nfor (const item of $items('Verify Insertions').map(i => i.json)) {\n  if (item.writeVerified !== true || item.aiScanned !== true || !clean(item.sourceFileId)) continue;\n  const newFilename = clean(item.aiSuggestedFilename);\n  if (newFilename && newFilename === clean(item.originalFilename)) continue;\n  const problem = roundTripProblem(item, newFilename);\n  results.push({\n    json: {\n      processingTimestamp: new Date().toISOString(),\n      sourceFileId: clean(item.sourceFileId),\n      originalFilename: clean(item.originalFilename),\n      newFilename: problem ? '' : newFilename,\n      tin: clean(item.tin),\n      invoiceNumber: clean(item.invoiceNumber),\n      invoiceDate: clean(item.invoiceDate),\n      amount: item.amount,\n      expensesRow: item.expensesRow ?? '',\n      renameAction: problem ? 'skip' : 'rename',\n      renameReason: problem\n        ? 'Kept the original filename because ' + problem + '. The expense is recorded; the audit log keeps this file linked to it.'\n        : ''\n    }\n  });\n}\nreturn results;\n"
+      },
+      "id": "e9c47e11-5800-47ca-a078-f134b919590b",
+      "name": "Plan File Renames",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        20640,
+        4704
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "rename-condition",
+              "leftValue": "={{ $json.renameAction }}",
+              "rightValue": "rename",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "fca871a0-b257-474c-af3c-c205e5ce2e18",
+      "name": "Rename Needed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        20880,
+        4704
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "fileId": {
+          "__rl": true,
+          "value": "={{ $json.sourceFileId }}",
+          "mode": "id"
+        },
+        "newUpdatedFileName": "={{ $json.newFilename }}",
+        "options": {}
+      },
+      "id": "9b535e7c-94f8-4a42-a8f9-e43f5229508e",
+      "name": "Rename Drive File",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        21120,
+        4624
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "<GOOGLE_DRIVE_CREDENTIAL_ID>",
+          "name": "Google Drive account"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "<GOOGLE_SHEETS_SPREADSHEET_ID>",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Automation Audit Log",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Processing Timestamp": "={{ $('Plan File Renames').item.json.processingTimestamp }}",
+            "Source File ID": "={{ $('Plan File Renames').item.json.sourceFileId }}",
+            "Original Filename": "={{ $('Plan File Renames').item.json.originalFilename }}",
+            "TIN": "={{ \"'\" + String($('Plan File Renames').item.json.tin ?? '') }}",
+            "Invoice Number": "={{ \"'\" + String($('Plan File Renames').item.json.invoiceNumber ?? '') }}",
+            "Invoice Date": "={{ $('Plan File Renames').item.json.invoiceDate }}",
+            "Amount": "={{ $('Plan File Renames').item.json.amount }}",
+            "Status": "={{ $('Plan File Renames').item.json.renameAction === 'rename' ? 'Renamed in Drive' : 'Rename skipped' }}",
+            "Expenses Row": "={{ $('Plan File Renames').item.json.expensesRow }}",
+            "Message": "={{ $('Plan File Renames').item.json.renameAction === 'rename' ? 'Renamed to ' + $('Plan File Renames').item.json.newFilename : $('Plan File Renames').item.json.renameReason }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Processing Timestamp",
+              "displayName": "Processing Timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Source File ID",
+              "displayName": "Source File ID",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Original Filename",
+              "displayName": "Original Filename",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "TIN",
+              "displayName": "TIN",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Invoice Number",
+              "displayName": "Invoice Number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Invoice Date",
+              "displayName": "Invoice Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Amount",
+              "displayName": "Amount",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Status",
+              "displayName": "Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Expenses Row",
+              "displayName": "Expenses Row",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Message",
+              "displayName": "Message",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {
+          "cellFormat": "USER_ENTERED"
+        }
+      },
+      "id": "7b51958e-1c08-4880-a028-394f8c3bf134",
+      "name": "Append Rename Audit",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        21380,
+        4704
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "<GOOGLE_SHEETS_CREDENTIAL_ID>",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "<GOOGLE_SHEETS_SPREADSHEET_ID>",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Automation Exception Queue",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Processing Timestamp": "={{ $('Plan File Renames').item.json.processingTimestamp }}",
+            "Source File ID": "={{ $('Plan File Renames').item.json.sourceFileId }}",
+            "Original Filename": "={{ $('Plan File Renames').item.json.originalFilename }}",
+            "Status": "Rename Failed",
+            "Reason": "={{ 'The expense was inserted and verified, but renaming the Drive file failed (' + ($json.error?.message ?? $json.error ?? 'unknown error') + '). Rename it by hand to: ' + $('Plan File Renames').item.json.newFilename }}",
+            "TIN": "={{ \"'\" + String($('Plan File Renames').item.json.tin ?? '') }}",
+            "Invoice Number": "={{ \"'\" + String($('Plan File Renames').item.json.invoiceNumber ?? '') }}",
+            "Invoice Date": "={{ $('Plan File Renames').item.json.invoiceDate }}",
+            "Amount": "={{ $('Plan File Renames').item.json.amount }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Processing Timestamp",
+              "displayName": "Processing Timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Source File ID",
+              "displayName": "Source File ID",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Original Filename",
+              "displayName": "Original Filename",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Status",
+              "displayName": "Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Reason",
+              "displayName": "Reason",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "TIN",
+              "displayName": "TIN",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Invoice Number",
+              "displayName": "Invoice Number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Invoice Date",
+              "displayName": "Invoice Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Amount",
+              "displayName": "Amount",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {
+          "cellFormat": "USER_ENTERED"
+        }
+      },
+      "id": "3c20e29a-08a3-44ac-a451-82d19a66c57f",
+      "name": "Append Rename Exception",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        21380,
+        4880
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "<GOOGLE_SHEETS_CREDENTIAL_ID>",
+          "name": "Google Sheets account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Run Expense Synchronization": {
+      "main": [
+        [
+          {
+            "node": "Ensure Expense Date and Amount Formats",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "List Invoice PDFs": {
+      "main": [
+        [
+          {
+            "node": "Read Business Registry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Business Registry": {
+      "main": [
+        [
+          {
+            "node": "Read Existing Expenses",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Existing Expenses": {
+      "main": [
+        [
+          {
+            "node": "Read Automation Audit Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Validate Match and Deduplicate": {
+      "main": [
+        [
+          {
+            "node": "Needs AI Scan?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid New Expense?": {
+      "main": [
+        [
+          {
+            "node": "Append Expense",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Duplicate?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append Expense": {
+      "main": [
+        [
+          {
+            "node": "Read Back Expenses",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Duplicate?": {
+      "main": [
+        [
+          {
+            "node": "Log Duplicate Skip",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Append Review Exception",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Back Expenses": {
+      "main": [
+        [
+          {
+            "node": "Verify Insertions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Insertions": {
+      "main": [
+        [
+          {
+            "node": "Write Verified?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write Verified?": {
+      "main": [
+        [
+          {
+            "node": "Append Processing Audit",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Append Review Exception",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "List Year Folders": {
+      "main": [
+        [
+          {
+            "node": "List Month Folders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "List Month Folders": {
+      "main": [
+        [
+          {
+            "node": "List Invoice PDFs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Identify Removed Drive Expenses": {
+      "main": [
+        [
+          {
+            "node": "Delete Expense Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delete Expense Row": {
+      "main": [
+        [
+          {
+            "node": "Read Expenses After Removals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Expenses After Removals": {
+      "main": [
+        [
+          {
+            "node": "Verify Removed Expenses",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Removed Expenses": {
+      "main": [
+        [
+          {
+            "node": "Removal Verified?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Removal Verified?": {
+      "main": [
+        [
+          {
+            "node": "Append Removal Audit",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Append Removal Exception",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ensure Expense Date and Amount Formats": {
+      "main": [
+        [
+          {
+            "node": "List Year Folders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Automation Audit Log": {
+      "main": [
+        [
+          {
+            "node": "Read Exception Queue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Exception Queue": {
+      "main": [
+        [
+          {
+            "node": "Parse Validate Match and Deduplicate",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Identify Removed Drive Expenses",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs AI Scan?": {
+      "main": [
+        [
+          {
+            "node": "Scan Invoice with AI",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Combine Parsed and Scanned",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Scan Invoice with AI": {
+      "main": [
+        [
+          {
+            "node": "Apply AI Scan Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apply AI Scan Results": {
+      "main": [
+        [
+          {
+            "node": "Combine Parsed and Scanned",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Combine Parsed and Scanned": {
+      "main": [
+        [
+          {
+            "node": "Valid New Expense?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append Processing Audit": {
+      "main": [
+        [
+          {
+            "node": "Plan File Renames",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Plan File Renames": {
+      "main": [
+        [
+          {
+            "node": "Rename Needed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rename Needed?": {
+      "main": [
+        [
+          {
+            "node": "Rename Drive File",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Append Rename Audit",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rename Drive File": {
+      "main": [
+        [
+          {
+            "node": "Append Rename Audit",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Append Rename Exception",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "timeSavedMode": "fixed",
+    "saveDataErrorExecution": "none",
+    "saveManualExecutions": false,
+    "callerPolicy": "workflowsFromSameOwner",
+    "availableInMCP": false
+  },
+  "pinData": {},
+  "active": false,
+  "tags": []
+}

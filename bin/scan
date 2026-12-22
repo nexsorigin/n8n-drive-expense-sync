@@ -1,0 +1,47 @@
+#!/usr/bin/env node
+// Scan local invoice files with Codex, exactly as the n8n scanner does through the bridge.
+//
+//   bin/scan <file> [file...]
+//
+// Prints one JSON result per file (the shape the n8n workflow returns). Uses the
+// bridge's Codex sign-in (bin/ez codex-login); each scan counts against your ChatGPT plan.
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const lib = require('../scanner/lib.js');
+const bridge = require('../bridge/codex-bridge.js');
+
+// Only a hint: the real type is identified from the file's bytes.
+const EXT_TYPES = {
+  pdf: 'application/pdf', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif',
+  webp: 'image/webp', heic: 'image/heic', heif: 'image/heif', tif: 'image/tiff', tiff: 'image/tiff', bmp: 'image/bmp',
+};
+
+async function main() {
+  const files = process.argv.slice(2);
+  if (files.length === 0 || files.includes('-h') || files.includes('--help')) {
+    console.log('Usage: bin/scan <file> [file...]\nScans PDF, JPEG, PNG, GIF or WebP invoices with Codex and prints JSON results.');
+    process.exit(files.length === 0 ? 1 : 0);
+  }
+
+  const cfg = bridge.loadConfig();
+  let failures = 0;
+  for (const file of files) {
+    const ext = path.extname(file).slice(1).toLowerCase();
+    const ctx = { fileId: null, fileName: path.basename(file), declaredMimeType: EXT_TYPES[ext] || '' };
+    let result;
+    try {
+      result = await bridge.scanFile({ bytes: fs.readFileSync(file), declaredMimeType: ctx.declaredMimeType }, cfg);
+    } catch (err) {
+      result = lib.errorResult(err.message || String(err));
+    }
+    ctx.mimeType = result.mimeType || ctx.declaredMimeType;
+    const final = lib.finalizeResult(ctx, result);
+    if (final.status !== 'ok') failures++;
+    console.log(JSON.stringify(final, null, 2));
+  }
+  process.exit(failures ? 2 : 0);
+}
+
+main();

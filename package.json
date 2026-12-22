@@ -1,0 +1,15 @@
+{
+  "name": "n8n-drive-expense-sync",
+  "private": true,
+  "license": "MIT",
+  "description": "n8n workflows that sync invoice files in Google Drive to a Google Sheets expense ledger.",
+  "scripts": {
+    "build": "node scripts/build-workflow.js",
+    "test": "node --test scanner/*.test.js bridge/*.test.js tests/*.test.js",
+    "scan": "node bin/scan",
+    "bridge": "node bridge/codex-bridge.js serve"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
